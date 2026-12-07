@@ -1,139 +1,137 @@
-// Kampung Derby — bootstrap: canvas, input, the frame loop, ?shot= states.
-// Opens game/index.html in a desktop browser and plays offline.
+// Kampung Derby — bootstrap: the canvas, keyboard and mouse, the frame
+// loop, and the deterministic ?shot= states used for the hand-in shots.
 
-import { VIEW_H, VIEW_W } from './config.js';
-import { handleKey, newMatch, update } from './game.js';
+import {
+  newMatch,
+  update,
+  handleKey,
+} from './game.js';
 import { render } from './render.js';
 import { shotState } from './shots.js';
 import { unlockAudio } from './audio.js';
+import { VIEW_H, VIEW_W } from './config.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 const statusEl = document.getElementById('status');
 
-const params = new URLSearchParams(location.search);
-const shotName = params.get('shot');
-const frozen = shotName != null;
-
-let state = frozen ? shotState(shotName) ?? newMatch() : newMatch();
-if (frozen && !shotState(shotName)) {
-  console.warn(`unknown ?shot=${shotName}; starting a normal match`);
-}
-
-function resize() {
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  canvas.width = Math.floor(VIEW_W * dpr);
-  canvas.height = Math.floor(VIEW_H * dpr);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  // Keep the 16:9 field letterboxed inside the window.
-  const scale = Math.min(window.innerWidth / VIEW_W, window.innerHeight / VIEW_H);
-  canvas.style.width = `${Math.floor(VIEW_W * scale)}px`;
-  canvas.style.height = `${Math.floor(VIEW_H * scale)}px`;
-}
-window.addEventListener('resize', resize);
-resize();
-
-// ---- input ----
-const keys = new Set();
 const input = {
-  up: false, down: false, left: false, right: false,
-  shootHeld: false, passPressed: false,
-  mouseX: null, mouseY: null, mouseClicked: false,
+  up: false,
+  down: false,
+  left: false,
+  right: false,
+  shootHeld: false,
+  passPressed: false,
+  mouseX: null,
+  mouseY: null,
+  mouseClicked: false,
 };
 
-function toLogical(event) {
-  const rect = canvas.getBoundingClientRect();
+let state = newMatch();
+
+// The game draws in a 1280-by-800 logical space, letterboxed into the window.
+let viewScale = 1;
+let viewOX = 0;
+let viewOY = 0;
+
+function fitView() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  viewScale = Math.min(canvas.width / VIEW_W, canvas.height / VIEW_H);
+  viewOX = (canvas.width - VIEW_W * viewScale) / 2;
+  viewOY = (canvas.height - VIEW_H * viewScale) / 2;
+}
+
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(viewScale, 0, 0, viewScale, viewOX, viewOY);
+  render(ctx, state);
+}
+
+function toLogical(clientX, clientY) {
   return {
-    x: ((event.clientX - rect.left) / rect.width) * VIEW_W,
-    y: ((event.clientY - rect.top) / rect.height) * VIEW_H,
+    x: (clientX - viewOX) / viewScale,
+    y: (clientY - viewOY) / viewScale,
   };
 }
 
-const KEYMAP = {
-  ArrowUp: 'up', KeyW: 'up',
-  ArrowDown: 'down', KeyS: 'down',
-  ArrowLeft: 'left', KeyA: 'left',
-  ArrowRight: 'right', KeyD: 'right',
-  Space: 'shoot',
-  ShiftLeft: 'pass', ShiftRight: 'pass',
-};
-
-window.addEventListener('keydown', (event) => {
-  unlockAudio();
-  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(event.code)) {
-    event.preventDefault();
-  }
-  if (event.repeat) return;
-  keys.add(event.code);
-  const action = KEYMAP[event.code];
-  if (action === 'pass') input.passPressed = true;
-  if (action === 'shoot') input.shootHeld = true;
-  const named = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-  handleKey(state, event.key === ' ' ? ' ' : named, true);
-  syncKeys();
-});
-
-window.addEventListener('keyup', (event) => {
-  keys.delete(event.code);
-  if (KEYMAP[event.code] === 'shoot') input.shootHeld = false;
-  syncKeys();
-});
-
-function syncKeys() {
-  input.up = keys.has('ArrowUp') || keys.has('KeyW');
-  input.down = keys.has('ArrowDown') || keys.has('KeyS');
-  input.left = keys.has('ArrowLeft') || keys.has('KeyA');
-  input.right = keys.has('ArrowRight') || keys.has('KeyD');
+function keyFlag(code, value) {
+  if (code === 'KeyW' || code === 'ArrowUp') input.up = value;
+  else if (code === 'KeyS' || code === 'ArrowDown') input.down = value;
+  else if (code === 'KeyA' || code === 'ArrowLeft') input.left = value;
+  else if (code === 'KeyD' || code === 'ArrowRight') input.right = value;
 }
 
-canvas.addEventListener('mousemove', (event) => {
-  const p = toLogical(event);
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') {
+    input.shootHeld = true;
+    e.preventDefault();
+    return;
+  }
+  if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+    if (!e.repeat) input.passPressed = true;
+    return;
+  }
+  if (e.code === 'Enter' || e.code === 'KeyR' || e.code === 'KeyM') {
+    unlockAudio();
+    handleKey(state, e.key, true);
+    return;
+  }
+  keyFlag(e.code, true);
+  if (
+    e.code === 'ArrowUp' ||
+    e.code === 'ArrowDown' ||
+    e.code === 'ArrowLeft' ||
+    e.code === 'ArrowRight'
+  ) {
+    e.preventDefault();
+  }
+});
+
+window.addEventListener('keyup', (e) => {
+  if (e.code === 'Space') input.shootHeld = false;
+  keyFlag(e.code, false);
+});
+
+canvas.addEventListener('mousemove', (e) => {
+  const p = toLogical(e.clientX, e.clientY);
   input.mouseX = p.x;
   input.mouseY = p.y;
 });
 
-canvas.addEventListener('mousedown', (event) => {
+canvas.addEventListener('mousedown', (e) => {
   unlockAudio();
-  const p = toLogical(event);
+  const p = toLogical(e.clientX, e.clientY);
   input.mouseX = p.x;
   input.mouseY = p.y;
-  if (state.phase === 'title') {
-    handleKey(state, 'Enter', true);
-    return;
-  }
-  if (state.phase === 'fulltime') return;
   input.mouseClicked = true;
 });
 
-// ---- frame loop ----
-let last = performance.now();
-let announced = '';
+window.addEventListener('resize', () => {
+  fitView();
+  draw();
+});
 
-function announce(text) {
-  if (text === announced) return;
-  announced = text;
-  statusEl.textContent = text;
-}
+const params = new URLSearchParams(window.location.search);
+const shotName = params.get('shot');
+const shot = shotName ? shotState(shotName) : null;
 
-function frame(now) {
-  const dt = (now - last) / 1000;
-  last = now;
-  if (!frozen) {
+fitView();
+if (shot) {
+  // A screenshot state renders once and never updates.
+  state = shot;
+  draw();
+} else {
+  let last = performance.now();
+  const frame = (now) => {
+    const dt = Math.min((now - last) / 1000, 1 / 30);
+    last = now;
     update(state, input, dt);
-    input.passPressed = false;
-    input.mouseClicked = false;
-  } else {
-    // Screenshot states are frozen: advance only the clock-free animation
-    // time so the render (net pulse, banner) looks alive, without moving
-    // the match itself.
-    state.time += dt;
-  }
-  render(ctx, state);
-  if (state.phase === 'play') {
-    announce(`Merah ${state.score.home}, Biru ${state.score.away}. ${Math.ceil(state.clock)} seconds left.`);
-  } else if (state.phase === 'fulltime') {
-    announce(`Full time. Merah ${state.score.home}, Biru ${state.score.away}.`);
-  }
+    draw();
+    statusEl.textContent =
+      `Kampung Derby: MERAH ${state.score.home}, BIRU ${state.score.away}, ${state.phase}`;
+    requestAnimationFrame(frame);
+  };
   requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);

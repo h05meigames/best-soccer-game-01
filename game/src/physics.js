@@ -1,251 +1,184 @@
-// Kampung Derby — physics: ball and player movement, collisions, goal checks.
-// Pure functions over plain state objects; no DOM here, so Node can test it.
+// Kampung Derby — the world step: players run, the ball rolls and slows,
+// bounces off the walls and the posts, gets trapped or deflects off a
+// player, and a goal is spotted the moment the ball crosses a line
+// inside the mouth.
 
 import {
   BALL_FRICTION,
-  BALL_MAX_SPEED,
   BALL_R,
-  DRIBBLE_OFFSET,
-  GOAL_DEPTH,
   GOAL_HALF,
+  KICK_GRACE,
   PITCH,
-  PLAYER_ACCEL,
   PLAYER_R,
   PLAYER_SPEED,
+  clampNum,
+  distBetween,
+  pitchMidY,
 } from './config.js';
+import { sfx } from './audio.js';
 
-export function makePlayer(team, index, x, y, name, role) {
-  return {
-    team, index, name, role,
-    x, y, vx: 0, vy: 0,
-    faceX: team.attackDir, faceY: 0, // direction the player last ran / looks
-    hasBall: false,
-    kickCooldown: 0,
-  };
-}
-
-export function makeBall() {
-  return {
-    x: PITCH.x + PITCH.w / 2,
-    y: PITCH.y + PITCH.h / 2,
-    vx: 0, vy: 0,
-    owner: null, // the player currently dribbling it, or null when loose
-    lastTouch: null,
-    grace: 0, // seconds after a kick during which the kicker's own team cannot touch it
-    spin: 0,
-  };
-}
-
-export function clampSpeed(body, max) {
-  const s = Math.hypot(body.vx, body.vy);
-  if (s > max) {
-    body.vx = (body.vx / s) * max;
-    body.vy = (body.vy / s) * max;
-  }
-}
-
-// Move a player toward an input direction (dx, dy in -1..1) for dt seconds.
-export function stepPlayer(p, dx, dy, dt) {
-  const len = Math.hypot(dx, dy);
-  if (len > 0.01) {
-    p.vx += (dx / len) * PLAYER_ACCEL * dt;
-    p.vy += (dy / len) * PLAYER_ACCEL * dt;
-    p.faceX = dx / len;
-    p.faceY = dy / len;
+// Strike the ball along (dx, dy) at `speed` pixels per second. The kicker
+// may be null (a test kick, say); the grace window only applies when a
+// player kicked it, so their own team cannot deflect it straight away.
+export function kickBall(ball, dx, dy, speed, kicker = null) {
+  const len = Math.sqrt(dx * dx + dy * dy);
+  const nx = len > 0.001 ? dx / len : 1;
+  const ny = len > 0.001 ? dy / len : 0;
+  if (ball.owner) ball.owner.hasBall = false;
+  ball.owner = null;
+  ball.vx = nx * speed;
+  ball.vy = ny * speed;
+  ball.lastTouch = kicker;
+  if (kicker) {
+    ball.grace = KICK_GRACE;
+    ball.graceTeam = kicker.team;
   } else {
-    // No input: strong decel so players stop crisply.
-    p.vx *= Math.pow(0.0001, dt);
-    p.vy *= Math.pow(0.0001, dt);
-  }
-  clampSpeed(p, PLAYER_SPEED);
-  p.x += p.vx * dt;
-  p.y += p.vy * dt;
-  if (p.kickCooldown > 0) p.kickCooldown -= dt;
-  keepPlayerInField(p);
-}
-
-function keepPlayerInField(p) {
-  // Players stay inside the pitch plus a small margin behind their own goal
-  // line so the keeper can stand in the mouth; nobody runs through the net.
-  const m = PLAYER_R;
-  const top = PITCH.y + m;
-  const bottom = PITCH.y + PITCH.h - m;
-  const left = PITCH.x - GOAL_DEPTH - 4;
-  const right = PITCH.x + PITCH.w + GOAL_DEPTH + 4;
-  p.x = Math.min(Math.max(p.x, left), right);
-  p.y = Math.min(Math.max(p.y, top), bottom);
-  // Keep outfield players out of the net box unless they are the keeper.
-  if (p.role !== 'GK') {
-    const cy = PITCH.y + PITCH.h / 2;
-    if (p.x < PITCH.x - 2 && Math.abs(p.y - cy) < GOAL_HALF) p.x = PITCH.x - 2;
-    if (p.x > PITCH.x + PITCH.w + 2 && Math.abs(p.y - cy) < GOAL_HALF) p.x = PITCH.x + PITCH.w + 2;
+    ball.grace = 0;
+    ball.graceTeam = null;
   }
 }
 
-// Push two overlapping players apart so they cannot stand inside each other.
-export function separatePlayers(players) {
+// One world step: players move, bodies separate, the ball moves. Returns
+// the key of the team that scored ('home' or 'away'), or null.
+export function stepPhysics(state, dt) {
+  movePlayers(state, dt);
+  separatePlayers(state.players);
+  return moveBall(state, dt);
+}
+
+// Run every player along the input vector the match or the AI set for them
+// (p.ix, p.iy), keep them inside the pitch, and turn their facing with them.
+function movePlayers(state, dt) {
+  for (const p of state.players) {
+    const ix = p.ix || 0;
+    const iy = p.iy || 0;
+    p.vx = ix * PLAYER_SPEED;
+    p.vy = iy * PLAYER_SPEED;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    const mag = Math.sqrt(ix * ix + iy * iy);
+    if (mag > 0.05) {
+      p.faceX = ix / mag;
+      p.faceY = iy / mag;
+    }
+    p.x = clampNum(p.x, PITCH.x + PLAYER_R, PITCH.x + PITCH.w - PLAYER_R);
+    p.y = clampNum(p.y, PITCH.y + PLAYER_R, PITCH.y + PITCH.h - PLAYER_R);
+  }
+}
+
+// Push overlapping players apart so they cannot stand inside each other.
+function separatePlayers(players) {
+  const minGap = PLAYER_R * 2 - 1;
   for (let i = 0; i < players.length; i++) {
     for (let j = i + 1; j < players.length; j++) {
       const a = players[i];
       const b = players[j];
       const dx = b.x - a.x;
       const dy = b.y - a.y;
-      const d = Math.hypot(dx, dy);
-      const min = PLAYER_R * 2;
-      if (d > 0.001 && d < min) {
-        const push = (min - d) / 2;
-        const nx = dx / d;
-        const ny = dy / d;
-        a.x -= nx * push;
-        a.y -= ny * push;
-        b.x += nx * push;
-        b.y += ny * push;
-      }
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d < 0.01 || d >= minGap) continue;
+      const push = (minGap - d) / 2;
+      const nx = dx / d;
+      const ny = dy / d;
+      a.x -= nx * push;
+      a.y -= ny * push;
+      b.x += nx * push;
+      b.y += ny * push;
     }
   }
 }
 
-// Step the ball for dt seconds. Returns 'home' | 'away' | 'post' | null:
-// which goal was scored (the team that attacked that goal), a post hit, or
-// nothing notable. Goal lines are the pitch edges; the mouth is GOAL_HALF
-// tall around the centre; anything outside the mouth bounces off the wall.
-export function stepBall(ball, dt) {
-  if (ball.owner) {
-    // Dribbling: the ball rides just ahead of its carrier.
-    const o = ball.owner;
-    ball.x = o.x + o.faceX * DRIBBLE_OFFSET;
-    ball.y = o.y + o.faceY * DRIBBLE_OFFSET;
-    ball.vx = o.vx;
-    ball.vy = o.vy;
+// Move the ball and answer whether it scored. A held ball rides its carrier.
+function moveBall(state, dt) {
+  const ball = state.ball;
+  if (ball.grace > 0) ball.grace -= dt;
+  const carrier = ball.owner;
+  if (carrier) {
+    ball.x = carrier.x + carrier.faceX * 20;
+    ball.y = carrier.y + carrier.faceY * 20;
+    ball.vx = 0;
+    ball.vy = 0;
     return null;
   }
-  ball.vx *= Math.pow(BALL_FRICTION, dt);
-  ball.vy *= Math.pow(BALL_FRICTION, dt);
-  if (ball.grace > 0) ball.grace -= dt;
-  clampSpeed(ball, BALL_MAX_SPEED);
+  const drag = Math.pow(BALL_FRICTION, dt);
+  ball.vx *= drag;
+  ball.vy *= drag;
   ball.x += ball.vx * dt;
   ball.y += ball.vy * dt;
-  ball.spin += Math.hypot(ball.vx, ball.vy) * dt * 0.02;
-
-  const cy = PITCH.y + PITCH.h / 2;
-  const top = PITCH.y + BALL_R;
-  const bottom = PITCH.y + PITCH.h - BALL_R;
-  const left = PITCH.x + BALL_R;
-  const right = PITCH.x + PITCH.w - BALL_R;
-
-  if (ball.y < top) { ball.y = top; ball.vy = Math.abs(ball.vy) * 0.7; }
-  if (ball.y > bottom) { ball.y = bottom; ball.vy = -Math.abs(ball.vy) * 0.7; }
-
-  // Goal mouths: the left goal is attacked by AWAY, the right by HOME.
-  let event = null;
-  if (ball.x < left) {
-    if (Math.abs(ball.y - cy) < GOAL_HALF - BALL_R * 0.4) {
-      if (ball.x < PITCH.x - GOAL_DEPTH) {
-        ball.x = PITCH.x - GOAL_DEPTH;
-        return 'away'; // into the left goal: a goal for AWAY.
+  const midY = pitchMidY();
+  const leftLine = PITCH.x;
+  const rightLine = PITCH.x + PITCH.w;
+  const inMouth = Math.abs(ball.y - midY) < GOAL_HALF - 2;
+  // A goal: the ball's centre past the line, inside the mouth.
+  if (ball.x > rightLine && inMouth) return 'home';
+  if (ball.x < leftLine && inMouth) return 'away';
+  // The walls behind the goals: only where there is no mouth to enter.
+  if (!inMouth) {
+    if (ball.x + BALL_R > rightLine) {
+      ball.x = rightLine - BALL_R;
+      if (ball.vx > 0) {
+        ball.vx = -ball.vx * 0.55;
+        postOrWall(ball, midY);
       }
-    } else if (ball.x < PITCH.x - BALL_R) {
-      ball.x = PITCH.x - BALL_R;
-      ball.vx = Math.abs(ball.vx) * 0.65;
-      event = postNear(ball, cy);
-    } else {
-      ball.x = left;
-      ball.vx = Math.abs(ball.vx) * 0.65;
-    }
-  }
-  if (ball.x > right) {
-    if (Math.abs(ball.y - cy) < GOAL_HALF - BALL_R * 0.4) {
-      if (ball.x > PITCH.x + PITCH.w + GOAL_DEPTH) {
-        ball.x = PITCH.x + PITCH.w + GOAL_DEPTH;
-        return 'home'; // right goal is attacked by HOME.
+    } else if (ball.x - BALL_R < leftLine) {
+      ball.x = leftLine + BALL_R;
+      if (ball.vx < 0) {
+        ball.vx = -ball.vx * 0.55;
+        postOrWall(ball, midY);
       }
-    } else if (ball.x > PITCH.x + PITCH.w + BALL_R) {
-      ball.x = PITCH.x + PITCH.w + BALL_R;
-      ball.vx = -Math.abs(ball.vx) * 0.65;
-      event = postNear(ball, cy);
-    } else {
-      ball.x = right;
-      ball.vx = -Math.abs(ball.vx) * 0.65;
     }
   }
-  return event;
-}
-
-function postNear(ball, cy) {
-  // A bounce close to a post rings it; a bounce far from the mouth is a wall.
-  return Math.abs(ball.y - cy) < GOAL_HALF + 26 ? 'post' : null;
-}
-
-// When the ball is loose, the first player close enough to touch it takes it.
-// A player who just kicked it cannot instantly re-take it, and the kicker's
-// own team cannot touch it during the post-kick grace window, so a shot
-// leaves cleanly instead of deflecting off a teammate standing behind it.
-export function tryTakeBall(ball, players) {
-  if (ball.owner) return null;
-  for (const p of players) {
-    if (p.kickCooldown > 0) continue;
-    if (ball.grace > 0 && ball.lastTouch && p.team === ball.lastTouch.team) continue;
-    const d = Math.hypot(ball.x - p.x, ball.y - p.y);
-    if (d < PLAYER_R + BALL_R + 6) {
-      ball.owner = p;
-      p.hasBall = true;
-      ball.lastTouch = p;
-      ball.vx = 0;
-      ball.vy = 0;
-      return p;
-    }
+  // The touchlines.
+  if (ball.y + BALL_R > PITCH.y + PITCH.h) {
+    ball.y = PITCH.y + PITCH.h - BALL_R;
+    if (ball.vy > 0) ball.vy = -ball.vy * 0.55;
+  } else if (ball.y - BALL_R < PITCH.y) {
+    ball.y = PITCH.y + BALL_R;
+    if (ball.vy < 0) ball.vy = -ball.vy * 0.55;
   }
+  touchPlayers(state);
   return null;
 }
 
-// A loose ball rolling into a player is trapped; a fast ball is deflected.
-export function collideBallWithPlayers(ball, players) {
+// A ball hitting the wall near a post pings and kicks sideways off it.
+function postOrWall(ball, midY) {
+  const nearPost = Math.abs(ball.y - midY) < GOAL_HALF + 14;
+  if (!nearPost) return;
+  sfx.post();
+  ball.vy += ball.y > midY ? 130 : -130;
+}
+
+// A loose ball meeting a player is trapped when it is slow (or a soft pass
+// to a teammate), and bounces off them when it arrives hard.
+function touchPlayers(state) {
+  const ball = state.ball;
   if (ball.owner) return;
-  const speed = Math.hypot(ball.vx, ball.vy);
-  for (const p of players) {
-    if (ball.grace > 0 && ball.lastTouch && p.team === ball.lastTouch.team) continue;
-    const dx = ball.x - p.x;
-    const dy = ball.y - p.y;
-    const d = Math.hypot(dx, dy);
-    const min = PLAYER_R + BALL_R;
-    if (d < min && d > 0.001) {
-      if (speed < 320) {
-        ball.owner = p;
-        p.hasBall = true;
-        ball.lastTouch = p;
-        ball.vx = 0;
-        ball.vy = 0;
-      } else {
-        // Deflect: push the ball out and damp it, as a block or a save.
-        const nx = dx / d;
-        const ny = dy / d;
-        ball.x = p.x + nx * (min + 1);
-        ball.y = p.y + ny * (min + 1);
-        const dot = ball.vx * nx + ball.vy * ny;
-        ball.vx -= 1.6 * dot * nx;
-        ball.vy -= 1.6 * dot * ny;
-        ball.vx *= 0.55;
-        ball.vy *= 0.55;
-      }
-      return;
+  for (const p of state.players) {
+    const d = distBetween(ball.x, ball.y, p.x, p.y);
+    const reach = PLAYER_R + BALL_R;
+    if (d >= reach) continue;
+    if (ball.grace > 0 && ball.graceTeam === p.team) continue;
+    const speed = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
+    const kickerMate = ball.lastTouch != null && ball.lastTouch.team === p.team;
+    if (speed < 300 || (kickerMate && speed < 620)) {
+      ball.owner = p;
+      p.hasBall = true;
+      ball.vx = 0;
+      ball.vy = 0;
+      ball.grace = 0;
+      continue;
+    }
+    const nx = d > 0.01 ? (ball.x - p.x) / d : 1;
+    const ny = d > 0.01 ? (ball.y - p.y) / d : 0;
+    ball.x = p.x + nx * reach;
+    ball.y = p.y + ny * reach;
+    const along = ball.vx * nx + ball.vy * ny;
+    if (along < 0) {
+      ball.vx -= 2 * along * nx;
+      ball.vy -= 2 * along * ny;
+      ball.vx *= 0.6;
+      ball.vy *= 0.6;
+      if (speed > 320) sfx.kick(0.25);
     }
   }
-}
-
-export function releaseBall(ball) {
-  if (ball.owner) ball.owner.hasBall = false;
-  ball.owner = null;
-}
-
-// Kick the ball from its owner in direction (dx, dy) with the given power.
-export function kickBall(ball, dx, dy, power) {
-  const len = Math.hypot(dx, dy) || 1;
-  const owner = ball.owner;
-  releaseBall(ball);
-  ball.vx = (dx / len) * power;
-  ball.vy = (dy / len) * power;
-  ball.lastTouch = owner;
-  ball.grace = 0.25; // let the shot clear the kicker's own team
-  if (owner) owner.kickCooldown = 0.35;
-  return owner;
 }

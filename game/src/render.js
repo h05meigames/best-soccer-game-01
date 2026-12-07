@@ -1,16 +1,31 @@
-// Kampung Derby — canvas rendering: pitch, goals, players, ball, HUD, screens.
-// All art is drawn with canvas primitives; no image assets are loaded.
+// Kampung Derby — everything on screen, drawn with canvas primitives:
+// the striped pitch, the goals and their nets, the players, the ball, the
+// scoreboard and the overlays for the title, kick-off, goals and full time.
 
 import {
   BALL_R,
-  GOAL_DEPTH,
   GOAL_HALF,
-  HUD_H,
   PITCH,
   PLAYER_R,
+  TEAMS,
   VIEW_H,
   VIEW_W,
+  pitchMidY,
 } from './config.js';
+import { isMuted } from './audio.js';
+
+const SURROUND = '#0e2f1c';
+const STRIPE_A = '#38a35f';
+const STRIPE_B = '#2f9455';
+const LINE = 'rgba(255, 255, 255, 0.9)';
+const GOLD = '#ffd166';
+
+function formatClock(seconds) {
+  const total = Math.max(0, Math.ceil(seconds));
+  const m = Math.floor(total / 60);
+  const sec = total % 60;
+  return `${m}:${String(sec).padStart(2, '0')}`;
+}
 
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
@@ -22,384 +37,369 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function drawPitch(ctx, time) {
-  const { x, y, w, h } = PITCH;
-  const cy = y + h / 2;
-  const cx = x + w / 2;
+// Draw the whole match state onto a context already transformed into the
+// 1280-by-800 logical space.
+export function render(ctx, s) {
+  drawSurround(ctx);
+  drawPitch(ctx);
+  drawGoals(ctx);
+  drawPlayers(ctx, s);
+  drawBall(ctx, s);
+  drawAim(ctx, s);
+  drawHud(ctx, s);
+  if (s.phase === 'title') drawTitle(ctx);
+  else if (s.phase === 'kickoff') drawKickoff(ctx, s);
+  else if (s.phase === 'goal') drawGoalBanner(ctx, s);
+  else if (s.phase === 'fulltime') drawFullTime(ctx, s);
+}
 
-  // Grass: alternating mowing stripes.
-  const stripes = 12;
+function drawSurround(ctx) {
+  ctx.fillStyle = SURROUND;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(PITCH.x - 16, PITCH.y - 16, PITCH.w + 32, PITCH.h + 32);
+}
+
+function drawPitch(ctx) {
+  const stripes = 10;
+  const sw = PITCH.w / stripes;
   for (let i = 0; i < stripes; i++) {
-    ctx.fillStyle = i % 2 === 0 ? '#2f9e4f' : '#2a8f47';
-    ctx.fillRect(x + (w / stripes) * i, y, w / stripes + 1, h);
+    ctx.fillStyle = i % 2 === 0 ? STRIPE_A : STRIPE_B;
+    ctx.fillRect(PITCH.x + i * sw, PITCH.y, sw + 1, PITCH.h);
   }
-  // Subtle light sweep so the grass is not flat.
-  const sheen = ctx.createLinearGradient(x, y, x + w, y + h);
-  sheen.addColorStop(0, 'rgba(255,255,255,0.05)');
-  sheen.addColorStop(0.5, 'rgba(255,255,255,0)');
-  sheen.addColorStop(1, 'rgba(0,0,0,0.08)');
-  ctx.fillStyle = sheen;
-  ctx.fillRect(x, y, w, h);
-
-  // Pitch border and markings.
-  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  const midX = PITCH.x + PITCH.w / 2;
+  const midY = pitchMidY();
+  ctx.strokeStyle = LINE;
   ctx.lineWidth = 3;
-  ctx.strokeRect(x, y, w, h);
+  ctx.strokeRect(PITCH.x, PITCH.y, PITCH.w, PITCH.h);
   ctx.beginPath();
-  ctx.moveTo(cx, y);
-  ctx.lineTo(cx, y + h);
+  ctx.moveTo(midX, PITCH.y);
+  ctx.lineTo(midX, PITCH.y + PITCH.h);
   ctx.stroke();
   ctx.beginPath();
-  ctx.arc(cx, cy, 86, 0, Math.PI * 2);
+  ctx.arc(midX, midY, 68, 0, Math.PI * 2);
   ctx.stroke();
-  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.fillStyle = LINE;
   ctx.beginPath();
-  ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+  ctx.arc(midX, midY, 4, 0, Math.PI * 2);
   ctx.fill();
+  drawBox(ctx, PITCH.x, midY, 1);
+  drawBox(ctx, PITCH.x + PITCH.w, midY, -1);
+  drawCorners(ctx);
+}
 
-  // Penalty boxes and six-yard boxes, both ends.
-  for (const side of [0, 1]) {
-    const bx = side === 0 ? x : x + w;
-    const dir = side === 0 ? 1 : -1;
-    ctx.strokeRect(Math.min(bx, bx + dir * 168), cy - 158, 168, 316);
-    ctx.strokeRect(Math.min(bx, bx + dir * 68), cy - 92, 68, 184);
-    // Penalty spot and arc.
+// One end's boxes: the penalty box, the goal box, the spot and its arc.
+function drawBox(ctx, lineX, midY, dir) {
+  ctx.strokeStyle = LINE;
+  ctx.lineWidth = 2.5;
+  const boxW = 150;
+  const boxH = 280;
+  const sixW = 62;
+  const sixH = 170;
+  ctx.strokeRect(
+    dir > 0 ? lineX : lineX - boxW,
+    midY - boxH / 2,
+    boxW,
+    boxH,
+  );
+  ctx.strokeRect(
+    dir > 0 ? lineX : lineX - sixW,
+    midY - sixH / 2,
+    sixW,
+    sixH,
+  );
+  const spotX = lineX + dir * 105;
+  ctx.fillStyle = LINE;
+  ctx.beginPath();
+  ctx.arc(spotX, midY, 4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  if (dir > 0) ctx.arc(spotX, midY, 55, -0.9, 0.9);
+  else ctx.arc(spotX, midY, 55, Math.PI - 0.9, Math.PI + 0.9);
+  ctx.stroke();
+}
+
+// Quarter arcs in the four corners.
+function drawCorners(ctx) {
+  const r = 16;
+  const corners = [
+    [PITCH.x, PITCH.y, 0],
+    [PITCH.x + PITCH.w, PITCH.y, Math.PI / 2],
+    [PITCH.x + PITCH.w, PITCH.y + PITCH.h, Math.PI],
+    [PITCH.x, PITCH.y + PITCH.h, -Math.PI / 2],
+  ];
+  ctx.strokeStyle = LINE;
+  ctx.lineWidth = 2.5;
+  for (const [cx, cy, start] of corners) {
     ctx.beginPath();
-    ctx.arc(bx + dir * 118, cy, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(bx + dir * 118, cy, 92, side === 0 ? -Math.PI / 3.1 : Math.PI - Math.PI / 3.1, side === 0 ? Math.PI / 3.1 : Math.PI + Math.PI / 3.1);
+    ctx.arc(cx, cy, r, start, start + Math.PI / 2);
     ctx.stroke();
-    // Corner arcs: only the quarter inside the pitch.
-    const corners = [
-      { cx: bx, cy: y, a0: 0, a1: Math.PI / 2 },
-      { cx: bx + w, cy: y, a0: Math.PI / 2, a1: Math.PI },
-      { cx: bx, cy: y + h, a0: -Math.PI / 2, a1: 0 },
-      { cx: bx + w, cy: y + h, a0: Math.PI, a1: Math.PI * 1.5 },
-    ];
-    for (const c of corners) {
+  }
+}
+
+function drawGoals(ctx) {
+  const midY = pitchMidY();
+  drawGoal(ctx, PITCH.x, midY, -1);
+  drawGoal(ctx, PITCH.x + PITCH.w, midY, 1);
+}
+
+// A goal: a net box behind the line with a grid, white frame and posts.
+function drawGoal(ctx, lineX, midY, dir) {
+  const depth = 30;
+  const top = midY - GOAL_HALF - 8;
+  const height = (GOAL_HALF + 8) * 2;
+  const x0 = dir < 0 ? lineX - depth : lineX;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+  ctx.fillRect(x0, top, depth, height);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+  ctx.lineWidth = 1;
+  for (let gx = x0 + 7; gx < x0 + depth; gx += 7) {
+    ctx.beginPath();
+    ctx.moveTo(gx, top);
+    ctx.lineTo(gx, top + height);
+    ctx.stroke();
+  }
+  for (let gy = top + 7; gy < top + height; gy += 7) {
+    ctx.beginPath();
+    ctx.moveTo(x0, gy);
+    ctx.lineTo(x0 + depth, gy);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(x0, top, depth, height);
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(lineX, midY - GOAL_HALF, 4.5, 0, Math.PI * 2);
+  ctx.arc(lineX, midY + GOAL_HALF, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawPlayers(ctx, s) {
+  for (const p of s.players) {
+    const team = TEAMS[p.team];
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(p.x + 2, p.y + 4, PLAYER_R, PLAYER_R * 0.55, 0, 0, Math.PI * 2);
+    ctx.fill();
+    if (p === s.active) {
+      ctx.strokeStyle = GOLD;
+      ctx.lineWidth = 3.5;
       ctx.beginPath();
-      ctx.arc(c.cx, c.cy, 18, c.a0, c.a1);
+      ctx.arc(p.x, p.y, PLAYER_R + 6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = GOLD;
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y - PLAYER_R - 16);
+      ctx.lineTo(p.x - 7, p.y - PLAYER_R - 26);
+      ctx.lineTo(p.x + 7, p.y - PLAYER_R - 26);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.fillStyle = team.shirt;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, PLAYER_R, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = team.shirtDark;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    if (s.ball.owner === p) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, PLAYER_R + 2.5, 0, Math.PI * 2);
       ctx.stroke();
     }
-  }
-
-  // Goals: white posts and a net drawn as a fine grid, sticking out past
-  // each goal line. A faint pulse runs through the net after a goal.
-  drawGoal(ctx, x, cy, -1, time);
-  drawGoal(ctx, x + w, cy, 1, time);
-}
-
-function drawGoal(ctx, lineX, cy, dir, time) {
-  const netX = dir < 0 ? lineX - GOAL_DEPTH : lineX;
-  const pulse = 0.5 + 0.5 * Math.sin(time * 2.2);
-  ctx.fillStyle = `rgba(255,255,255,${0.10 + pulse * 0.05})`;
-  ctx.fillRect(netX, cy - GOAL_HALF, GOAL_DEPTH, GOAL_HALF * 2);
-  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-  ctx.lineWidth = 1;
-  for (let gx = 0; gx <= GOAL_DEPTH; gx += 8) {
-    ctx.beginPath();
-    ctx.moveTo(netX + gx, cy - GOAL_HALF);
-    ctx.lineTo(netX + gx, cy + GOAL_HALF);
-    ctx.stroke();
-  }
-  for (let gy = -GOAL_HALF; gy <= GOAL_HALF; gy += 8) {
-    ctx.beginPath();
-    ctx.moveTo(netX, cy + gy);
-    ctx.lineTo(netX + GOAL_DEPTH, cy + gy);
-    ctx.stroke();
-  }
-  // Posts and crossbar.
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 6;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(lineX, cy - GOAL_HALF);
-  ctx.lineTo(lineX, cy + GOAL_HALF);
-  ctx.stroke();
-  ctx.lineCap = 'butt';
-}
-
-function drawPlayer(ctx, p, isActive, time) {
-  const bob = Math.hypot(p.vx, p.vy) > 30 ? Math.sin(time * 14 + p.index * 2) * 1.5 : 0;
-  // Drop shadow.
-  ctx.fillStyle = 'rgba(0,0,0,0.30)';
-  ctx.beginPath();
-  ctx.ellipse(p.x, p.y + PLAYER_R + 3, PLAYER_R * 0.9, 4, 0, 0, Math.PI * 2);
-  ctx.fill();
-  // Active-player ring so the human always knows who they control.
-  if (isActive) {
-    ctx.strokeStyle = '#ffd23e';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y + bob, PLAYER_R + 6, 0, Math.PI * 2);
-    ctx.stroke();
-    // Little marker above the active player.
-    ctx.fillStyle = '#ffd23e';
-    ctx.beginPath();
-    ctx.moveTo(p.x - 7, p.y - PLAYER_R - 16);
-    ctx.lineTo(p.x + 7, p.y - PLAYER_R - 16);
-    ctx.lineTo(p.x, p.y - PLAYER_R - 7);
-    ctx.closePath();
-    ctx.fill();
-  }
-  // Shirt.
-  ctx.fillStyle = p.teamColor;
-  ctx.beginPath();
-  ctx.arc(p.x, p.y + bob, PLAYER_R, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = p.teamDark;
-  ctx.lineWidth = 2.5;
-  ctx.stroke();
-  // Number.
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 13px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(String(p.index + 1), p.x, p.y + bob + 0.5);
-  // Keeper gloves: a white band.
-  if (p.role === 'GK') {
     ctx.fillStyle = '#ffffff';
-    ctx.fillRect(p.x - PLAYER_R + 3, p.y + bob + PLAYER_R - 6, PLAYER_R * 2 - 6, 3);
-  }
-}
-
-function drawBall(ctx, ball) {
-  // Shadow grows smaller the faster the ball moves (a hint of lift).
-  const speed = Math.hypot(ball.vx, ball.vy);
-  const lift = Math.min(6, speed / 160);
-  ctx.fillStyle = 'rgba(0,0,0,0.35)';
-  ctx.beginPath();
-  ctx.ellipse(ball.x, ball.y + BALL_R + 2, BALL_R * 0.85, 3.5, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.save();
-  ctx.translate(ball.x, ball.y - lift);
-  ctx.rotate(ball.spin);
-  ctx.fillStyle = '#ffffff';
-  ctx.beginPath();
-  ctx.arc(0, 0, BALL_R, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = '#1c1c1c';
-  ctx.lineWidth = 1.5;
-  ctx.stroke();
-  // Classic pentagon patches, rotated by the ball's spin.
-  ctx.fillStyle = '#1c1c1c';
-  ctx.beginPath();
-  ctx.arc(0, 0, 3.4, 0, Math.PI * 2);
-  ctx.fill();
-  for (let i = 0; i < 5; i++) {
-    const a = (i / 5) * Math.PI * 2;
-    ctx.beginPath();
-    ctx.arc(Math.cos(a) * 6.4, Math.sin(a) * 6.4, 2, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  ctx.restore();
-}
-
-function drawAim(ctx, aim, charging) {
-  if (!aim) return;
-  ctx.save();
-  ctx.strokeStyle = charging ? '#ffd23e' : 'rgba(255,255,255,0.85)';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.arc(aim.x, aim.y, charging ? 12 : 9, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(aim.x - 15, aim.y);
-  ctx.lineTo(aim.x - 6, aim.y);
-  ctx.moveTo(aim.x + 6, aim.y);
-  ctx.lineTo(aim.x + 15, aim.y);
-  ctx.moveTo(aim.x, aim.y - 15);
-  ctx.lineTo(aim.x, aim.y - 6);
-  ctx.moveTo(aim.x, aim.y + 6);
-  ctx.lineTo(aim.x, aim.y + 15);
-  ctx.stroke();
-  ctx.restore();
-}
-
-function clockText(seconds) {
-  const s = Math.max(0, Math.ceil(seconds));
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
-}
-
-function drawHUD(ctx, state) {
-  const { home, away, clock, phase } = state;
-  // Scoreboard board.
-  const bw = 520;
-  const bx = (VIEW_W - bw) / 2;
-  ctx.fillStyle = 'rgba(8,20,12,0.92)';
-  roundRect(ctx, bx, 10, bw, 54, 10);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
-  ctx.lineWidth = 1.5;
-  roundRect(ctx, bx, 10, bw, 54, 10);
-  ctx.stroke();
-
-  ctx.textBaseline = 'middle';
-  // Home side: a wide colour chip holding the team name, then the score.
-  ctx.fillStyle = home.color;
-  roundRect(ctx, bx + 8, 18, 66, 38, 6);
-  ctx.fill();
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 14px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(home.name, bx + 41, 38);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 26px system-ui, sans-serif';
-  ctx.textAlign = 'right';
-  ctx.fillText(String(state.score.home), bx + 158, 38);
-
-  // Away side.
-  ctx.fillStyle = away.color;
-  roundRect(ctx, bx + bw - 74, 18, 66, 38, 6);
-  ctx.fill();
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 14px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(away.name, bx + bw - 41, 38);
-  ctx.font = 'bold 26px system-ui, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText(String(state.score.away), bx + bw - 158, 38);
-
-  // Clock in the middle.
-  ctx.fillStyle = clock <= 10 && phase === 'play' ? '#ff5d5d' : '#ffffff';
-  ctx.font = 'bold 24px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(clockText(clock), VIEW_W / 2, 37);
-  ctx.fillStyle = 'rgba(255,255,255,0.55)';
-  ctx.font = '11px system-ui, sans-serif';
-  ctx.fillText(phase === 'fulltime' ? 'FULL TIME' : 'KAMPUNG DERBY', VIEW_W / 2, 56);
-
-  // Match info, left and right of the board.
-  ctx.fillStyle = 'rgba(255,255,255,0.75)';
-  ctx.font = '13px system-ui, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText('5-a-side  •  2:00 match', 20, 38);
-  ctx.textAlign = 'right';
-  ctx.fillText(state.muted ? 'M — sound off' : 'M — sound on', VIEW_W - 20, 38);
-
-  // Shot power bar, shown while the human charges a shot.
-  if (state.charge > 0) {
-    const pw = 220;
-    const px = (VIEW_W - pw) / 2;
-    const py = HUD_H + 8;
-    ctx.fillStyle = 'rgba(0,0,0,0.55)';
-    roundRect(ctx, px - 6, py - 6, pw + 12, 22, 8);
-    ctx.fill();
-    ctx.fillStyle = state.charge > 0.75 ? '#ff5d5d' : '#ffd23e';
-    roundRect(ctx, px, py, pw * state.charge, 10, 5);
-    ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 11px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('SHOT POWER — release SPACE to shoot', VIEW_W / 2, py + 26);
-  }
-}
-
-function banner(ctx, title, sub) {
-  ctx.fillStyle = 'rgba(6,18,10,0.72)';
-  ctx.fillRect(0, VIEW_H / 2 - 92, VIEW_W, 184);
-  ctx.fillStyle = '#ffd23e';
-  ctx.font = 'bold 64px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(title, VIEW_W / 2, VIEW_H / 2 - 26);
-  if (sub) {
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '24px system-ui, sans-serif';
-    ctx.fillText(sub, VIEW_W / 2, VIEW_H / 2 + 42);
-  }
-}
-
-function drawTitle(ctx, state) {
-  ctx.fillStyle = 'rgba(6,18,10,0.55)';
-  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 76px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('KAMPUNG DERBY', VIEW_W / 2, 210);
-  ctx.fillStyle = '#ffd23e';
-  ctx.font = 'bold 26px system-ui, sans-serif';
-  ctx.fillText('MERAH  vs  BIRU  —  street soccer, 5-a-side', VIEW_W / 2, 272);
-  ctx.fillStyle = 'rgba(255,255,255,0.9)';
-  ctx.font = '20px system-ui, sans-serif';
-  ctx.fillText('Move: WASD or arrow keys      Shoot: click where you aim, or hold SPACE', VIEW_W / 2, 350);
-  ctx.fillText('Pass: SHIFT      Mute: M      First to the final whistle wins', VIEW_W / 2, 382);
-  const pulse = 0.6 + 0.4 * Math.sin(state.time * 3);
-  ctx.fillStyle = `rgba(255,210,62,${pulse})`;
-  ctx.font = 'bold 28px system-ui, sans-serif';
-  ctx.fillText('Press ENTER or click to kick off', VIEW_W / 2, 452);
-  ctx.fillStyle = 'rgba(255,255,255,0.6)';
-  ctx.font = '15px system-ui, sans-serif';
-  ctx.fillText('You play MERAH (red), attacking the right-hand goal. 2-minute match.', VIEW_W / 2, 500);
-}
-
-function drawFullTime(ctx, state) {
-  ctx.fillStyle = 'rgba(6,18,10,0.78)';
-  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
-  const { home, away } = state.score;
-  const result = home > away ? 'MERAH WIN!' : home < away ? 'BIRU WIN!' : 'DRAW!';
-  const sub = home > away
-    ? 'The kampung erupts — Merah take the derby.'
-    : home < away
-      ? 'Biru take the derby. Rematch?'
-      : 'Honours even after two minutes of end-to-end stuff.';
-  ctx.fillStyle = '#ffd23e';
-  ctx.font = 'bold 64px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('FULL TIME', VIEW_W / 2, 170);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 44px system-ui, sans-serif';
-  ctx.fillText(`${state.home.name}  ${home} — ${away}  ${state.away.name}`, VIEW_W / 2, 250);
-  ctx.fillStyle = '#ffd23e';
-  ctx.font = 'bold 30px system-ui, sans-serif';
-  ctx.fillText(result, VIEW_W / 2, 318);
-  ctx.fillStyle = 'rgba(255,255,255,0.9)';
-  ctx.font = '20px system-ui, sans-serif';
-  ctx.fillText(sub, VIEW_W / 2, 362);
-  // Scorers and shots.
-  const lines = [
-    `Shots — Merah ${state.stats.shots.home}   •   Biru ${state.stats.shots.away}`,
-    `Goalscorers: ${state.stats.scorers.length ? state.stats.scorers.join(', ') : 'none — a goalless derby'}`,
-  ];
-  ctx.font = '18px system-ui, sans-serif';
-  lines.forEach((line, i) => ctx.fillText(line, VIEW_W / 2, 420 + i * 32));
-  const pulse = 0.6 + 0.4 * Math.sin(state.time * 3);
-  ctx.fillStyle = `rgba(255,210,62,${pulse})`;
-  ctx.font = 'bold 24px system-ui, sans-serif';
-  ctx.fillText('Press R to play again', VIEW_W / 2, 520);
-}
-
-export function render(ctx, state) {
-  ctx.clearRect(0, 0, VIEW_W, VIEW_H);
-  // Backdrop.
-  ctx.fillStyle = '#0c2417';
-  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
-  drawPitch(ctx, state.time);
-  for (const p of state.players) {
-    drawPlayer(ctx, p, state.active === p, state.time);
-  }
-  drawBall(ctx, state.ball);
-  drawAim(ctx, state.aim, state.charge > 0);
-  drawHUD(ctx, state);
-
-  if (state.phase === 'title') drawTitle(ctx, state);
-  else if (state.phase === 'goal') banner(ctx, 'GOOOL!', state.goalText);
-  else if (state.phase === 'kickoff') banner(ctx, state.countdown > 0 ? String(Math.ceil(state.countdown)) : 'KICK OFF!', '');
-  else if (state.phase === 'fulltime') drawFullTime(ctx, state);
-
-  // Controls hint along the bottom, outside the pitch.
-  if (state.phase === 'play') {
-    ctx.fillStyle = 'rgba(255,255,255,0.5)';
-    ctx.font = '12px system-ui, sans-serif';
+    ctx.font = 'bold 13px system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('WASD / arrows — move   •   click — shoot at the cursor   •   hold SPACE — power shot at goal   •   SHIFT — pass', VIEW_W / 2, VIEW_H - 8);
+    ctx.fillText(String(p.index + 1), p.x, p.y + 0.5);
+    ctx.font = '11px system-ui, sans-serif';
+    ctx.fillText(p.name, p.x, p.y + PLAYER_R + 11);
+    if (p === s.active && s.charging) {
+      const w = 46;
+      const x = p.x - w / 2;
+      const y = p.y - PLAYER_R - 40;
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+      ctx.fillRect(x, y, w, 7);
+      ctx.fillStyle = GOLD;
+      ctx.fillRect(x, y, w * s.charge, 7);
+    }
   }
+  ctx.textBaseline = 'alphabetic';
 }
 
-export { clockText };
+function drawBall(ctx, s) {
+  const b = s.ball;
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
+  ctx.beginPath();
+  ctx.ellipse(b.x + 2, b.y + 3, BALL_R + 1, (BALL_R + 1) * 0.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(b.x, b.y, BALL_R, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#1d1d1d';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.fillStyle = '#1d1d1d';
+  ctx.beginPath();
+  ctx.arc(b.x, b.y, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// The gold crosshair where a click would send the ball, while a home
+// player carries it.
+function drawAim(ctx, s) {
+  if (!s.aim || !s.ball.owner || s.ball.owner.team !== 'home') return;
+  const a = s.aim;
+  ctx.strokeStyle = GOLD;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(a.x, a.y, 11, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(a.x - 16, a.y);
+  ctx.lineTo(a.x - 6, a.y);
+  ctx.moveTo(a.x + 6, a.y);
+  ctx.lineTo(a.x + 16, a.y);
+  ctx.moveTo(a.x, a.y - 16);
+  ctx.lineTo(a.x, a.y - 6);
+  ctx.moveTo(a.x, a.y + 6);
+  ctx.lineTo(a.x, a.y + 16);
+  ctx.stroke();
+}
+
+function drawHud(ctx, s) {
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 26px system-ui, sans-serif';
+  ctx.fillText('KAMPUNG DERBY', 28, 44);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+  ctx.font = '13px system-ui, sans-serif';
+  ctx.fillText('5-a-side street soccer', 28, 66);
+  const pillW = 380;
+  const pillX = (VIEW_W - pillW) / 2;
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+  roundRect(ctx, pillX, 16, pillW, 64, 12);
+  ctx.fill();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.fillStyle = TEAMS.home.shirt;
+  ctx.fillText('MERAH', pillX + 62, 48);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 30px system-ui, sans-serif';
+  ctx.fillText(String(s.score.home), pillX + 138, 48);
+  ctx.fillText('—', pillX + 190, 48);
+  ctx.fillText(String(s.score.away), pillX + 242, 48);
+  ctx.fillStyle = TEAMS.away.shirt;
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.fillText('BIRU', pillX + 318, 48);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+  roundRect(ctx, VIEW_W / 2 - 55, 88, 110, 32, 9);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.fillText(formatClock(s.clock), VIEW_W / 2, 105);
+  ctx.textAlign = 'right';
+  ctx.font = '13px system-ui, sans-serif';
+  ctx.fillStyle = isMuted() ? GOLD : 'rgba(255, 255, 255, 0.55)';
+  ctx.fillText(isMuted() ? 'MUTED — press M' : 'M — mute', VIEW_W - 28, 44);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
+  ctx.font = '14px system-ui, sans-serif';
+  ctx.fillText(
+    'WASD / arrows — move  ·  Click — shoot  ·  Hold SPACE — power shot  ·  SHIFT — pass  ·  ENTER — kick off',
+    VIEW_W / 2,
+    700,
+  );
+}
+
+function drawTitle(ctx) {
+  ctx.fillStyle = 'rgba(4, 18, 10, 0.72)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 68px system-ui, sans-serif';
+  ctx.fillText('KAMPUNG DERBY', VIEW_W / 2, 300);
+  ctx.fillStyle = GOLD;
+  ctx.fillRect(VIEW_W / 2 - 130, 322, 260, 4);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+  ctx.font = '24px system-ui, sans-serif';
+  ctx.fillText('5-a-side street soccer  ·  MERAH vs BIRU', VIEW_W / 2, 372);
+  ctx.font = '18px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+  const lines = [
+    'Move with WASD or the arrow keys — you play the red shirt with the gold ring',
+    'Click to shoot at the cursor  ·  hold SPACE to charge a power shot  ·  SHIFT to pass',
+    'M mutes the sound  ·  first to the final whistle wins',
+  ];
+  lines.forEach((line, i) => ctx.fillText(line, VIEW_W / 2, 430 + i * 30));
+  ctx.fillStyle = GOLD;
+  ctx.font = 'bold 26px system-ui, sans-serif';
+  ctx.fillText('Press ENTER to kick off', VIEW_W / 2, 560);
+}
+
+function drawKickoff(ctx, s) {
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+  roundRect(ctx, VIEW_W / 2 - 190, 250, 380, 110, 14);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 40px system-ui, sans-serif';
+  ctx.fillText('KICK-OFF', VIEW_W / 2, 300);
+  ctx.fillStyle = GOLD;
+  ctx.font = 'bold 30px system-ui, sans-serif';
+  ctx.fillText(String(Math.ceil(s.countdown)), VIEW_W / 2, 340);
+}
+
+function drawGoalBanner(ctx, s) {
+  ctx.fillStyle = 'rgba(4, 18, 10, 0.45)';
+  ctx.fillRect(0, 240, VIEW_W, 170);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = GOLD;
+  ctx.font = 'bold 92px system-ui, sans-serif';
+  ctx.fillText('GOOOL!', VIEW_W / 2, 330);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '26px system-ui, sans-serif';
+  ctx.fillText(s.goalText, VIEW_W / 2, 378);
+}
+
+function drawFullTime(ctx, s) {
+  ctx.fillStyle = 'rgba(4, 18, 10, 0.78)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 60px system-ui, sans-serif';
+  ctx.fillText('FULL TIME', VIEW_W / 2, 210);
+  const result =
+    s.score.home > s.score.away
+      ? 'MERAH win the derby!'
+      : s.score.away > s.score.home
+        ? 'BIRU win the derby!'
+        : 'A derby draw!';
+  ctx.fillStyle = GOLD;
+  ctx.font = 'bold 28px system-ui, sans-serif';
+  ctx.fillText(result, VIEW_W / 2, 262);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 46px system-ui, sans-serif';
+  ctx.fillText(`${s.score.home} — ${s.score.away}`, VIEW_W / 2, 330);
+  ctx.font = '19px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+  s.stats.scorers.forEach((line, i) => ctx.fillText(line, VIEW_W / 2, 384 + i * 28));
+  const afterScorers = 384 + s.stats.scorers.length * 28 + 14;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
+  ctx.fillText(
+    `Shots: MERAH ${s.stats.shots.home} — ${s.stats.shots.away} BIRU`,
+    VIEW_W / 2,
+    afterScorers,
+  );
+  ctx.fillStyle = GOLD;
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.fillText('Press R for a rematch', VIEW_W / 2, afterScorers + 44);
+}
