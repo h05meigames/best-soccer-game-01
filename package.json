@@ -1,0 +1,1 @@
+{"description":"Kampung Derby — an original 5-a-side street soccer game for the make.fun best-soccer-game bounty. Static files, no network, keyboard and mouse.","license":"MIT","name":"kampung-derby","private":true,"scripts":{"handin":"MAKEFUN_OUTPUT_DIR=out node main.ts","serve":"node serve.ts","test":"node /tmp/soccer-test.mjs"},"type":"module","version":"1.0.0"}
