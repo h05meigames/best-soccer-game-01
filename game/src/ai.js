@@ -4,6 +4,10 @@
 
 import { FORMATION, GOAL_HALF, PITCH, PLAYER_R, goalCenter, ownGoalCenter } from './config.js';
 
+function clamp(v, lo, hi) {
+  return Math.min(Math.max(v, lo), hi);
+}
+
 // Where a player should stand in formation, shifted toward the ball a little
 // so the team stays compact instead of frozen on its spots.
 export function formationSpot(player, ball, team) {
@@ -21,6 +25,8 @@ export function formationSpot(player, ball, team) {
   };
 }
 
+// Steer toward (tx, ty): a unit-ish input vector, scaled down near the target
+// so the player settles instead of orbiting it.
 function steer(player, tx, ty, dt, speedScale = 1) {
   const dx = tx - player.x;
   const dy = ty - player.y;
@@ -88,18 +94,51 @@ export function aiMove(player, ball, mates, foes, team, dt, decide) {
   return steer(player, spot.x, spot.y, dt, 0.85);
 }
 
+// Is a loose ball actually travelling toward this goal line? A sideways pass
+// across the box is fast but harmless — the keeper must not charge out at it.
+function ballFlyingAtGoal(ball, goalX) {
+  if (ball.owner != null) return false;
+  const speed = Math.hypot(ball.vx, ball.vy);
+  if (speed < 240) return false;
+  const towardLeft = goalX < PITCH.x + PITCH.w / 2;
+  return towardLeft ? ball.vx < -200 : ball.vx > 200;
+}
+
 function keeperMove(player, ball, myGoal, dt) {
   const cy = PITCH.y + PITCH.h / 2;
-  const inRange = Math.abs(ball.x - myGoal.x) < 330 && ball.owner?.team !== player.team;
-  // Stand on the goal line, tracking the ball's height.
-  const gx = myGoal.x + (myGoal.x < PITCH.x + PITCH.w / 2 ? 16 : -16);
-  let gy = cy + (ball.y - cy) * 0.45;
-  gy = Math.min(Math.max(gy, cy - GOAL_HALF + PLAYER_R), cy + GOAL_HALF - PLAYER_R);
-  if (inRange && ball.owner == null && Math.hypot(ball.vx, ball.vy) > 240) {
-    // A shot is flying in: rush out to meet it.
+  const goalX = myGoal.x;
+  const leftGoal = goalX < PITCH.x + PITCH.w / 2;
+  // The line position: a step off the goal line, tracking the ball's height.
+  const lineX = goalX + (leftGoal ? 16 : -16);
+  const lineY = clamp(cy + (ball.y - cy) * 0.45, cy - GOAL_HALF + PLAYER_R, cy + GOAL_HALF - PLAYER_R);
+
+  // A shot is flying in: cut its path at the goal line — stand where the
+  // ball will cross this keeper's line, not where it is right now.
+  const inRange = Math.abs(ball.x - goalX) < 330 && ball.owner?.team !== player.team;
+  if (inRange && ballFlyingAtGoal(ball, goalX)) {
+    const tHit = (lineX - ball.x) / ball.vx; // seconds until the ball reaches the line
+    if (tHit > 0 && tHit < 1.2) {
+      const py = clamp(ball.y + ball.vy * tHit, cy - GOAL_HALF + PLAYER_R, cy + GOAL_HALF - PLAYER_R);
+      return steer(player, lineX, py, dt, 1.15);
+    }
     return steer(player, ball.x, ball.y, dt, 1.15);
   }
-  return steer(player, gx, gy, dt, 0.9);
+
+  // An opposing carrier is closing in: step off the line to cut the angle,
+  // further out the closer they get, tracking the ball-to-goal line.
+  const foeCarrier = ball.owner && ball.owner.team !== player.team;
+  if (foeCarrier) {
+    const dist = Math.hypot(ball.x - goalX, ball.y - cy);
+    if (dist < 300) {
+      const t = (300 - dist) / 300; // 0 far away, 1 right on top of the keeper
+      const out = leftGoal ? 1 : -1; // out of the keeper's own goal
+      const ax = lineX + out * 64 * t;
+      const ay = clamp(cy + (ball.y - cy) * (0.45 + 0.35 * t), cy - GOAL_HALF + PLAYER_R, cy + GOAL_HALF - PLAYER_R);
+      return steer(player, ax, ay, dt, 1);
+    }
+  }
+
+  return steer(player, lineX, lineY, dt, 0.9);
 }
 
 function nearestOf(player, others) {
